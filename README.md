@@ -4,18 +4,6 @@
 
 UNPA started as a way to check throughput on a VyOS firewall. Today the repository contains two independent programs: a single-file Python monitor and a [native Linux eBPF flow monitor](docs/EBPF.md). The Python program does not load eBPF.
 
-## Try the interface in 30 seconds
-
-```sh
-git clone https://github.com/greenfan/unpa.git
-cd unpa
-python3 unpa.py --demo
-```
-
-The demo uses synthetic `.test` names and documentation addresses. It needs no network access, elevated privileges, or third-party packages. Use an interactive terminal; redirected demo output produces one snapshot.
-
-Press **d** to open DNS, **j** to hold the list and select an older reply, then **p** to resume. Press **d** again to return to traffic. Try **g** to switch grouping and **?** for help.
-
 ## Choose a data source
 
 - **Python · polling** — Default when run without root, or opt-in under `sudo` with `--poll`. `psutil` supplies socket information and interface counters. Per-connection packet counts are estimates, not measured packet totals. No DNS reply panel.
@@ -30,6 +18,7 @@ Only monitor systems and traffic you're authorized to observe. Prefer polling wh
 - **Cross-user visibility** — Root polling lists sockets across all users with real process names (such as system daemons); any socket without a visible owning process is labeled `(other user)`.
 - **Why polling counts bump together** — `psutil` exposes interface-level counters rather than per-socket packet totals, so polling spreads interface packet deltas across active sockets using heuristic weights. Use `sudo` capture (without `--poll`) for real per-connection counts.
 - **eBPF on macOS** — eBPF is Linux-only. On macOS, BPF capture via `tcpdump` (the default `sudo` path) is the platform equivalent.
+- **DoH / encrypted DNS** — DNS-over-HTTPS cannot be decrypted from the wire, but `unpa` captures plaintext hostnames from TLS ClientHello packets (SNI extension) when running with `sudo` on macOS or Linux. This works for both TLS 1.2 and 1.3 connections and populates the DNS panel and `-r` IP-to-name resolution without requiring system DNS configuration changes. Press `r` in the live view to substitute captured names for remote IPs in connection rows. Known gaps: ECH hides the SNI, QUIC/HTTP3 (UDP 443) carries no readable SNI, and connections made by IP literal stay IP-only.
 
 ## Install the Python edition from this checkout
 
@@ -44,7 +33,8 @@ unpa -o
 
 ## Keyboard guide · Python
 
-- **?** Show or dismiss help. **q** Quit.
+- **?** Show or dismiss help. **Q** Quit.
+- **q** Toggle reverse DNS lookups (`dig -x` / PTR; off by default unless `-q` is passed).
 - **g** Switch between process groups and individual connections.
 - **x** Switch between a fitted dashboard and scrolling reports.
 - **–** (minus key) Expand or collapse the dashboard DNS list. `-d N` sets the compact row count; `-d 0` hides it.

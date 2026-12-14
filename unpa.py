@@ -707,38 +707,127 @@ class DnsTracker:
         self.queries = {}
         self.recent_dns = deque(maxlen=max_entries)
         self.ip_to_name = {}
+        self._lock = threading.Lock()
+
+    def add_resolved_record(self, query, answers, timestamp=None):
+        if not query or not answers:
+            return
+        clean_query = query.rstrip('.')
+        clean_answers = [str(ans) for ans in answers if ans]
+        if not clean_query or not clean_answers:
+            return
+        with self._lock:
+            self.recent_dns.appendleft({
+                'query': clean_query,
+                'answers': clean_answers,
+                'time': timestamp if timestamp is not None else time.time()
+            })
+            for ans in clean_answers:
+                try:
+                    ipaddress.ip_address(ans)
+                except ValueError:
+                    continue
+                self.ip_to_name[ans] = clean_query
 
     def add_dns_packet(self, src_ip, src_port, dst_ip, dst_port, dns_data):
         if not dns_data:
             return
-        if not dns_data['is_response']:
-            self.queries[dns_data['id']] = {
-                'query': dns_data['query'],
-                'time': time.time(),
-                'client': src_ip
-            }
-        else:
-            query_info = self.queries.get(dns_data['id'])
-            if query_info and query_info['client'] == dst_ip:
-                self.recent_dns.appendleft({
-                    'query': query_info['query'],
-                    'answers': dns_data['answers'],
-                    'time': time.time()
-                })
-                for ip in dns_data['answers']:
-                    self.ip_to_name[ip] = query_info['query']
-                del self.queries[dns_data['id']]
-            elif dns_data['query'] and dns_data['answers']:
-                self.recent_dns.appendleft({
+        with self._lock:
+            if not dns_data['is_response']:
+                self.queries[dns_data['id']] = {
                     'query': dns_data['query'],
-                    'answers': dns_data['answers'],
-                    'time': time.time()
-                })
-                for ip in dns_data['answers']:
-                    self.ip_to_name[ip] = dns_data['query']
+                    'time': time.time(),
+                    'client': src_ip
+                }
+            else:
+                query_info = self.queries.get(dns_data['id'])
+                if query_info and query_info['client'] == dst_ip:
+                    self.recent_dns.appendleft({
+                        'query': query_info['query'],
+                        'answers': dns_data['answers'],
+                        'time': time.time()
+                    })
+                    for ip in dns_data['answers']:
+                        self.ip_to_name[ip] = query_info['query']
+                    del self.queries[dns_data['id']]
+                elif dns_data['query'] and dns_data['answers']:
+                    self.recent_dns.appendleft({
+                        'query': dns_data['query'],
+                        'answers': dns_data['answers'],
+                        'time': time.time()
+                    })
+                    for ip in dns_data['answers']:
+                        self.ip_to_name[ip] = dns_data['query']
 
     def get_recent_queries(self, count=5):
-        return list(self.recent_dns)[:count]
+        with self._lock:
+            return list(self.recent_dns)[:count]
+
+
+def extract_tls_sni(transport_packet):
+    """Extract SNI hostname from a TLS ClientHello. Returns hostname or None.
+
+    Handles TLS record layer (type 0x16 = handshake), ClientHello (type 0x01),
+    and SNI extension (type 0x00). Works for both TLS 1.2 and 1.3 ClientHellos.
+    transport_packet is the TCP segment (header + payload); the TCP data offset
+    is read from the header and the TLS record is parsed from the payload.
+    """
+    if not transport_packet or len(transport_packet) < 20:
+        return None
+    # TCP header is at least 20 bytes; data offset (upper 4 bits of byte 12) gives header length
+    tcp_hdr_len = (transport_packet[12] >> 4) * 4
+    if tcp_hdr_len < 20 or len(transport_packet) < tcp_hdr_len + 5:
+        return None
+    tls_data = transport_packet[tcp_hdr_len:]
+    # TLS record: content_type (1) + version (2) + length (2) + payload
+    if tls_data[0] != 0x16:  # 0x16 = Handshake
+        return None
+    # Handshake message: type (1) + length (3)
+    if tls_data[5] != 0x01:  # 0x01 = ClientHello
+        return None
+    # ClientHello: client_version (2) + random (32) + session_id + cipher_suites + compression + extensions
+    offset = 5 + 4 + 2 + 32  # skip handshake header + client_version + random
+    # session_id: uint8 length + data
+    if offset >= len(tls_data):
+        return None
+    session_id_len = tls_data[offset]
+    offset += 1 + session_id_len
+    # cipher_suites: uint16 length + data
+    if offset + 2 > len(tls_data):
+        return None
+    cipher_suites_len = (tls_data[offset] << 8) | tls_data[offset + 1]
+    offset += 2 + cipher_suites_len
+    # compression_methods: uint8 length + data
+    if offset >= len(tls_data):
+        return None
+    comp_methods_len = tls_data[offset]
+    offset += 1 + comp_methods_len
+    # extensions: uint16 length + data
+    if offset + 2 > len(tls_data):
+        return None
+    extensions_end = offset + 2 + ((tls_data[offset] << 8) | tls_data[offset + 1])
+    offset += 2
+    # Scan extensions for SNI (type 0x00)
+    while offset + 4 <= extensions_end and offset + 4 <= len(tls_data):
+        ext_type = (tls_data[offset] << 8) | tls_data[offset + 1]
+        ext_len = (tls_data[offset + 2] << 8) | tls_data[offset + 3]
+        offset += 4
+        if ext_type == 0x00:  # SNI
+            # server_name list: uint16 list_length + entries (uint8 type, uint16 length, uint8[] name)
+            # Skip the list_length (2 bytes), then read the first entry
+            offset += 2
+            if offset + 3 > len(tls_data):
+                return None
+            # entry: type (1) + length (2) + hostname
+            entry_type = tls_data[offset]
+            hostname_len = (tls_data[offset + 1] << 8) | tls_data[offset + 2]
+            offset += 3
+            if offset + hostname_len > len(tls_data):
+                return None
+            hostname = tls_data[offset:offset + hostname_len].decode('ascii', errors='ignore')
+            return hostname if hostname else None
+        offset += ext_len
+    return None
 
 class DnsView:
     """Presentation state only. Browsing freezes a copy of the bounded reply list."""
@@ -841,7 +930,9 @@ class ConnectionTracker:
         self.current_total_packets_per_sec = 0
         self.peak_total_bw = 0
         self.idle_toggle = defaultdict(int)
+        self.hosts_cache = {}
         self.ip_cache = {}
+        self.reverse_dns_enabled = bool(getattr(args, 'reverse_dns', False))
         self.dns_view = DnsView()
         self.show_help = False
         self.group_override = False
@@ -874,6 +965,8 @@ class ConnectionTracker:
 
         iface_stats = psutil.net_if_stats()
         iface_addrs = psutil.net_if_addrs()
+        best_iface = None
+        best_packets = -1
         fallback_iface = None
         for iface, stats in iface_stats.items():
             if iface == 'lo' or not getattr(stats, 'isup', False):
@@ -889,8 +982,20 @@ class ConnectionTracker:
                 except ValueError:
                     continue
                 if not ip_obj.is_loopback and not ip_obj.is_link_local and not ip_obj.is_unspecified:
-                    return iface
-        return fallback_iface
+                    if not IS_MACOS:
+                        return iface
+                    # Pick the routable interface with the most traffic so VPN
+                    # tunnels (utun) don't shadow the physical NIC on macOS.
+                    try:
+                        io = psutil.net_io_counters(pernic=True).get(iface)
+                        packets = (io.packets_sent + io.packets_recv) if io else 0
+                    except Exception:
+                        packets = 0
+                    if packets > best_packets:
+                        best_packets = packets
+                        best_iface = iface
+                    break
+        return best_iface or fallback_iface
 
     def _get_interface_addresses(self, interface):
         addresses = set()
@@ -1163,10 +1268,11 @@ class ConnectionTracker:
             members = [display_connections[item_id] for item_id in item_ids]
             base_conn, base_stats = members[0]
             proto, src_ip, src_port, dst_ip, dst_port = base_conn
+            label = f"[{len(members)}]highports"
             if varied_side == 'src':
-                merged_conn = (proto, src_ip, "highports", dst_ip, dst_port)
+                merged_conn = (proto, src_ip, label, dst_ip, dst_port)
             else:
-                merged_conn = (proto, src_ip, src_port, dst_ip, "highports")
+                merged_conn = (proto, src_ip, src_port, dst_ip, label)
 
             total_metric = sum(stats[0] for _, stats in members)
             total_packets = sum(stats[1] for _, stats in members)
@@ -1177,30 +1283,19 @@ class ConnectionTracker:
             display_histories[merged_conn] = self._merge_history_display([conn for conn, _ in members])
             consumed.update(item_ids)
 
-        # Pass 1: merge high source-port variants.
+        # Pass 1: merge high source-port variants to the same destination endpoint & port.
         src_groups = defaultdict(list)
         for idx, (conn, stats) in indexed:
             proto, src_ip, src_port, dst_ip, dst_port = conn
             if idx in consumed or proto not in (6, 17) or not isinstance(src_port, int):
                 continue
-            if src_port <= 35000:
+            if src_port < 32768:
                 continue
-            src_groups[(proto, src_ip, dst_ip, dst_port, process_name_of(stats))].append((idx, src_port))
+            src_groups[(proto, src_ip, dst_ip, dst_port, process_name_of(stats))].append(idx)
 
-        for _, ports in src_groups.items():
-            ports.sort(key=lambda x: x[1])
-            cluster = [ports[0][0]] if ports else []
-            prev_port = ports[0][1] if ports else None
-            for idx, port in ports[1:]:
-                if port - prev_port <= 9:
-                    cluster.append(idx)
-                else:
-                    if len(cluster) >= 2:
-                        merge_cluster(cluster, 'src')
-                    cluster = [idx]
-                prev_port = port
-            if len(cluster) >= 2:
-                merge_cluster(cluster, 'src')
+        for _, item_ids in src_groups.items():
+            if len(item_ids) >= 2:
+                merge_cluster(item_ids, 'src')
 
         # Pass 2: merge high destination-port variants among remaining entries.
         dst_groups = defaultdict(list)
@@ -1210,24 +1305,13 @@ class ConnectionTracker:
             proto, src_ip, src_port, dst_ip, dst_port = conn
             if proto not in (6, 17) or not isinstance(dst_port, int):
                 continue
-            if dst_port <= 35000:
+            if dst_port < 32768:
                 continue
-            dst_groups[(proto, src_ip, src_port, dst_ip, process_name_of(stats))].append((idx, dst_port))
+            dst_groups[(proto, src_ip, src_port, dst_ip, process_name_of(stats))].append(idx)
 
-        for _, ports in dst_groups.items():
-            ports.sort(key=lambda x: x[1])
-            cluster = [ports[0][0]] if ports else []
-            prev_port = ports[0][1] if ports else None
-            for idx, port in ports[1:]:
-                if port - prev_port <= 9:
-                    cluster.append(idx)
-                else:
-                    if len(cluster) >= 2:
-                        merge_cluster(cluster, 'dst')
-                    cluster = [idx]
-                prev_port = port
-            if len(cluster) >= 2:
-                merge_cluster(cluster, 'dst')
+        for _, item_ids in dst_groups.items():
+            if len(item_ids) >= 2:
+                merge_cluster(item_ids, 'dst')
 
         # Keep all non-merged entries unchanged.
         for idx, (conn, stats) in indexed:
@@ -1248,19 +1332,32 @@ class ConnectionTracker:
                         parts = line.split()
                         ip = parts[0]
                         if len(parts) > 1:
-                            self.ip_cache[ip] = parts[1]
+                            self.hosts_cache[ip] = parts[1]
         except Exception as e:
             pass  # Gracefully skip
 
+    def _format_endpoint(self, ip, endpoint_width):
+        if args.resolve:
+            return self.get_hostname(ip)[-endpoint_width:]
+        if self.dns_view.reverse:
+            name = self.dns_tracker.ip_to_name.get(ip)
+            if name:
+                return name[-endpoint_width:]
+        return ip[:endpoint_width]
+
     def get_hostname(self, ip):
+        if ip in self.hosts_cache:
+            return self.hosts_cache[ip]
+
+        if ip in self.dns_tracker.ip_to_name:
+            return self.dns_tracker.ip_to_name[ip]
+
+        if not self.reverse_dns_enabled:
+            return ip
+
         if ip in self.ip_cache:
             cached = self.ip_cache[ip]
             return cached if cached != ip else ip
-
-        if ip in self.dns_tracker.ip_to_name:
-            name = self.dns_tracker.ip_to_name[ip]
-            self.ip_cache[ip] = name
-            return name
 
         try:
             name = socket.gethostbyaddr(ip)[0]
@@ -1310,11 +1407,14 @@ class ConnectionTracker:
 
     def _resolver_thread(self):
         while True:
-            unresolved = [ip for ip, name in list(self.ip_cache.items()) if name == ip]
-            for ip in unresolved:
-                resolved = self._resolve_fallback(ip)
-                if resolved != ip:
-                    self.ip_cache[ip] = resolved
+            if self.reverse_dns_enabled:
+                unresolved = [ip for ip, name in list(self.ip_cache.items()) if name == ip]
+                for ip in unresolved:
+                    if not self.reverse_dns_enabled:
+                        break
+                    resolved = self._resolve_fallback(ip)
+                    if resolved != ip:
+                        self.ip_cache[ip] = resolved
             time.sleep(60)
 
     def add_packet(self, proto, src_ip, src_port, dst_ip, dst_port, size, packet_data=None):
@@ -1331,6 +1431,17 @@ class ConnectionTracker:
             dns_data = parse_dns(packet_data)
             if dns_data:
                 self.dns_tracker.add_dns_packet(src_ip, src_port, dst_ip, dst_port, dns_data)
+        elif proto == 6 and (src_port == 443 or dst_port == 443) and packet_data:
+            # Extract SNI from TLS ClientHello packets
+            sni_hostname = extract_tls_sni(packet_data)
+            if sni_hostname:
+                # Determine which IP is the remote endpoint (server) for this connection.
+                # The local IP is the one that owns the ephemeral (high) source port.
+                remote_ip = dst_ip if src_port > 1024 else src_ip
+                # Record the hostname-to-IP mapping so -r and get_hostname can use it
+                self.dns_tracker.add_resolved_record(sni_hostname, [remote_ip])
+                # Invalidate any cached IP→name for this connection so fresh SNI wins
+                self.ip_cache.pop(remote_ip, None)
 
     def _update_bandwidth_measurements(self):
         now = time.time()
@@ -1414,6 +1525,8 @@ class ConnectionTracker:
             self.truncation_enabled = not self.truncation_enabled
         elif key == 'g':
             self.group_override = not self.group_override
+        elif key == 'q':
+            self.reverse_dns_enabled = not self.reverse_dns_enabled
         elif not self.unprivileged_mode:
             return self.dns_view.handle(key, self.dns_tracker)
         else:
@@ -1467,11 +1580,11 @@ class ConnectionTracker:
             self._print_bottom_footer(term_size)
 
     def _print_bottom_footer(self, term_size):
-        footer_plain = '? help  q quit  g group  x scroll'
+        footer_plain = '? help  Q quit  q rev-dns  g group  x scroll'
         if self.show_help:
-            footer_plain = '? close help  q quit'
+            footer_plain = '? close help  Q quit'
         elif self.dns_view.focused:
-            footer_plain = 'd back  j/k move  p hold/live  r reverse  ? help  q quit'
+            footer_plain = 'd back  j/k move  p hold/live  r reverse  ? help  Q quit'
         elif not self.unprivileged_mode:
             footer_plain = 'd DNS  - expand  ' + footer_plain
         footer_width = len(footer_plain)
@@ -1493,6 +1606,7 @@ class ConnectionTracker:
             print(f"{Colors.BOLD}UNPA NetHound  /  Keyboard guide{Colors.RESET}")
             print("g     Group by process or show individual connections")
             print("x     Switch between fitted and scrolling output")
+            print("q     Run or prevent reverse DNS queries (dig -x / PTR)")
             if not self.unprivileged_mode:
                 print("d     Open DNS replies or return to traffic")
                 print("-     Expand or collapse the dashboard DNS list")
@@ -1502,7 +1616,7 @@ class ConnectionTracker:
                 print("+N    Additional IPv4 answers · — means none recorded")
             else:
                 print("Polling estimates traffic; DNS replies require packet capture.")
-            print("?     Close help     q     Quit")
+            print("?     Close help     Q     Quit")
             return
         if self.dns_view.focused:
             for line in self.dns_view.render(self.dns_tracker, width, max(1, term.lines - 3)):
@@ -1531,8 +1645,6 @@ class ConnectionTracker:
             mode = 'POLLING · root · estimated' if self.privileged_poll else 'POLLING · estimated'
         else:
             mode = 'CAPTURE'
-        if args.demo:
-            mode = 'DEMO · synthetic'
         layout = 'grouped' if group_by_process else 'flat'
         title = f"UNPA NetHound  /  {mode}  /  {layout}"
         centered_title = title.center(min(width, box_width) - 2)
@@ -1577,7 +1689,7 @@ class ConnectionTracker:
         if width < box_width:
             left_rows = [duration_str, total_str, rates_str, conn_str]
         right_rows = []
-        if not self.unprivileged_mode and (dns_count > 0 or self.dns_view.expanded):
+        if (not self.unprivileged_mode) and (dns_count > 0 or self.dns_view.expanded):
             panel_width = width - box_width - 2 if side_by_side else width
             limit = max(12, dns_count) if self.dns_view.expanded else dns_count
             room = term.lines - 7 - (0 if side_by_side else len(left_rows))
@@ -1655,14 +1767,8 @@ class ConnectionTracker:
             current_bw_color = get_unpriv_visual_color(current_scale) if self.unprivileged_mode else get_visual_color(current_scale)
             current_bw_display = f"{current_bw_color}{self._format_socket_rate_field(current_bw)}{Colors.RESET}"
             colored_history = display_histories.get(conn, self.get_colored_bandwidth_history(conn))
-            src_display = self.get_hostname(src_ip) if args.resolve else src_ip
-            dst_display = self.get_hostname(dst_ip) if args.resolve else dst_ip
-            if args.resolve:
-                src_display = src_display[-endpoint_width:]
-                dst_display = dst_display[-endpoint_width:]
-            else:
-                src_display = src_display[:endpoint_width]
-                dst_display = dst_display[:endpoint_width]
+            src_display = self._format_endpoint(src_ip, endpoint_width)
+            dst_display = self._format_endpoint(dst_ip, endpoint_width)
             if width < 120 and self.truncation_enabled:
                 # Preserve rates on laptops instead of clipping the entire right side.
                 label = process_display + ' ' if width >= 75 else ''
@@ -1674,8 +1780,8 @@ class ConnectionTracker:
                 print(f"{proto_color}{proto_display}{Colors.RESET} {label}"
                       f"{endpoints[0]:<{cell}} ↔ {endpoints[1]:<{cell}} {current_bw_display}")
             elif proto in (6, 17):
-                print(f"{proto_color}{proto_display}{Colors.RESET} Src: {Colors.CYAN}{src_display:20}:{src_port:<9}{Colors.RESET}  {Colors.WHITE}⥄{Colors.RESET}  "
-                      f"Dst: {Colors.CYAN}{dst_display:20}:{dst_port:<9}{Colors.RESET}  "
+                print(f"{proto_color}{proto_display}{Colors.RESET} Src: {Colors.CYAN}{src_display:20}:{src_port:<12}{Colors.RESET} {Colors.WHITE}⥄{Colors.RESET}  "
+                      f"Dst: {Colors.CYAN}{dst_display:20}:{dst_port:<12}{Colors.RESET}  "
                       f"{process_display} "
                       f"{metric_pad}{bytes_display}{metric_pad}{current_bw_display}{history_sep}{colored_history}")
             else:
@@ -1749,18 +1855,12 @@ class ConnectionTracker:
                 current_bw_color = get_unpriv_visual_color(current_scale) if self.unprivileged_mode else get_visual_color(current_scale)
                 current_bw_display = f"{current_bw_color}{self._format_socket_rate_field(current_bw)}{Colors.RESET}"
                 colored_history = display_histories.get(conn, self.get_colored_bandwidth_history(conn))
-                src_display = self.get_hostname(src_ip) if args.resolve else src_ip
-                dst_display = self.get_hostname(dst_ip) if args.resolve else dst_ip
-                if args.resolve:
-                    src_display = src_display[-endpoint_width:]
-                    dst_display = dst_display[-endpoint_width:]
-                else:
-                    src_display = src_display[:endpoint_width]
-                    dst_display = dst_display[:endpoint_width]
+                src_display = self._format_endpoint(src_ip, endpoint_width)
+                dst_display = self._format_endpoint(dst_ip, endpoint_width)
                 if proto in (6, 17):
                     total_label = f"{Colors.WHITE}{'Total' if self.unprivileged_mode else 'Bytes'}:{Colors.RESET}"
-                    print(f"  {proto_color}{proto_display}{Colors.RESET} {Colors.CYAN}{src_display:20}:{src_port:<9}{Colors.RESET}  {Colors.WHITE}→{Colors.RESET}  "
-                          f"{Colors.CYAN}{dst_display:20}:{dst_port:<9}{Colors.RESET}  "
+                    print(f"  {proto_color}{proto_display}{Colors.RESET} {Colors.CYAN}{src_display:20}:{src_port:<12}{Colors.RESET} {Colors.WHITE}→{Colors.RESET}  "
+                          f"{Colors.CYAN}{dst_display:20}:{dst_port:<12}{Colors.RESET}  "
                           f"{total_label}{metric_pad}{bytes_display}{metric_pad}{current_bw_display}{history_sep}{colored_history}")
                 else:
                     total_label = f"{Colors.WHITE}{'Total' if self.unprivileged_mode else 'Bytes'}:{Colors.RESET}"
@@ -1812,18 +1912,12 @@ class ConnectionTracker:
                 current_bw_color = get_unpriv_visual_color(current_scale) if self.unprivileged_mode else get_visual_color(current_scale)
                 current_bw_display = f"{current_bw_color}{self._format_socket_rate_field(current_bw)}{Colors.RESET}"
                 colored_history = display_histories.get(conn, self.get_colored_bandwidth_history(conn))
-                src_display = self.get_hostname(src_ip) if args.resolve else src_ip
-                dst_display = self.get_hostname(dst_ip) if args.resolve else dst_ip
-                if args.resolve:
-                    src_display = src_display[-endpoint_width:]
-                    dst_display = dst_display[-endpoint_width:]
-                else:
-                    src_display = src_display[:endpoint_width]
-                    dst_display = dst_display[:endpoint_width]
+                src_display = self._format_endpoint(src_ip, endpoint_width)
+                dst_display = self._format_endpoint(dst_ip, endpoint_width)
                 if proto in (6, 17):
                     total_label = f"{Colors.WHITE}{'Total' if self.unprivileged_mode else 'Bytes'}:{Colors.RESET}"
-                    print(f"  {proto_color}{proto_display}{Colors.RESET} {Colors.CYAN}{src_display:20}:{src_port:<9}{Colors.RESET}  {Colors.WHITE}→{Colors.RESET}  "
-                          f"{Colors.CYAN}{dst_display:20}:{dst_port:<9}{Colors.RESET}  "
+                    print(f"  {proto_color}{proto_display}{Colors.RESET} {Colors.CYAN}{src_display:20}:{src_port:<12}{Colors.RESET} {Colors.WHITE}→{Colors.RESET}  "
+                          f"{Colors.CYAN}{dst_display:20}:{dst_port:<12}{Colors.RESET}  "
                           f"{total_label}{metric_pad}{bytes_display}{metric_pad}{current_bw_display}{history_sep}{colored_history}")
                 else:
                     total_label = f"{Colors.WHITE}{'Total' if self.unprivileged_mode else 'Bytes'}:{Colors.RESET}"
@@ -1834,29 +1928,6 @@ class ConnectionTracker:
             print()
             lines_printed += 1
         return lines_printed
-
-def demo_sample(tracker):
-    """Offline fixtures for exploring the TUI without network access."""
-    names = ('api', 'assets', 'updates', 'status', 'cdn', 'mail', 'docs', 'auth')
-    now = time.time()
-    step = int(now - tracker.start_time)
-    for i, name in enumerate(names):
-        addr = f'192.0.2.{i + 1}'
-        key = (6, '198.51.100.5', 49000 + i, addr, 443)
-        stats = tracker.connections[key]
-        packets = 2 + (step + i * 7) % 29
-        stats[0] += packets * 1024
-        stats[1] += packets
-        stats[2] = {'process': ('browser', 'updater', 'client')[i % 3]}
-    recent = tracker.dns_tracker.recent_dns
-    for n in reversed(range(1 if recent else len(names))):
-        i = (step - n) % len(names)
-        answers = [f'192.0.2.{i+1}'] if i != 3 else []
-        if i % 2 == 0:
-            answers.append('203.0.113.18')
-        recent.appendleft({
-            'query': names[i] + '.example.test', 'answers': answers, 'time': now - n
-        })
 
 
 def enable_keyboard_shortcuts():
@@ -1902,12 +1973,11 @@ def main():
             "  unpa -ii google.com\n"
             "\n"
             "Runtime shortcuts:\n"
-            "  ? help   q quit   g group by process   x scrolling output\n"
+            "  ? help   Q quit   q rev-dns   g group by process   x scrolling output\n"
             "  Capture: d DNS view   - expand panel   r reverse names\n"
             "  DNS view: j/k older/newer   p hold/resume\n"
         ),
     )
-    parser.add_argument('--demo', action='store_true', help='Explore synthetic traffic and DNS replies without capture.')
     parser.add_argument('--poll', action='store_true',
                         help='Use psutil socket polling instead of packet capture (e.g. under sudo on macOS without tcpdump).')
     parser.add_argument('-n', '--no-local', action='store_true',
@@ -1929,40 +1999,37 @@ def main():
     parser.add_argument('-ii', '--include-only', action='append', default=[], metavar='IP_CIDR_OR_DOMAIN',
                         help='Capture only traffic matching these IP/CIDR/domain targets (repeatable). Domains resolve to current A/AAAA addresses.')
     parser.add_argument('-o', '--default-no-resolve', action='store_true',
-                        help='Special startup switch: if this is the only arg, run -t 1 -n -g (no -r). Ignored when combined with other flags.')
+                        help='Special startup switch: if this is the only arg, run -t 1 -n -g. Ignored when combined with other flags.')
     parser.add_argument('-nodns', '--no-dns-bypass', action='store_true',
                         help='Disable the -e port-53 bypass so DNS traffic is filtered like other traffic.')
     parser.add_argument('-r', '--resolve', action='store_true',
                         help='Resolve endpoint IPs to names using /etc/hosts, captured DNS, and reverse lookups.')
+    parser.add_argument('-q', '--reverse-dns', action='store_true',
+                        help='Enable reverse DNS queries (gethostbyaddr/dig -x/whois) on startup; OFF by default (toggle live with q).')
     parser.add_argument('-i', '--interface', type=str, default=None,
                         help='Capture interface (macOS examples: en0/en1; Linux examples: eth0/wlan0).')
     parser.add_argument('-m', '--merge-highport-sockets', action='store_true',
-                        help='Merge sockets that only differ by high src/dst ports (>35000) when those ports are in a close range (gap <= 9).')
+                        help='Consolidate sockets that only differ by ephemeral high ports (>=32768) to the same endpoint and port.')
     parser.add_argument('--version', action='version', version=f'%(prog)s {APP_VERSION}',
                         help='Show program version and exit.')
 
     cli_args = sys.argv[1:]
-    has_poll = '--poll' in cli_args
-    base_cli_args = [arg for arg in cli_args if arg != '--poll']
+    passthrough_set = {'--poll', '-q', '--reverse-dns'}
+    passthrough_flags = [arg for arg in cli_args if arg in passthrough_set]
+    base_cli_args = [arg for arg in cli_args if arg not in passthrough_set]
     if len(base_cli_args) == 1 and base_cli_args[0] in ('-o', '--default-no-resolve'):
-        expanded = ['-t', '1', '-n', '-g'] + (['--poll'] if has_poll else [])
+        expanded = ['-t', '1', '-n', '-g'] + passthrough_flags
         args = parser.parse_args(expanded)
     elif len(cli_args) == 1 and cli_args[0] in ('-h', '--help'):
         args = parser.parse_args()
     elif len(base_cli_args) == 0:
-        expanded = ['-t', '1', '-n', '-e', '-g', '-r'] + (['--poll'] if has_poll else [])
+        expanded = ['-t', '1', '-n', '-e', '-g', '-r'] + passthrough_flags
         args = parser.parse_args(expanded)
     else:
         args = parser.parse_args()
 
     if args.time <= 0 or args.dns_count < 0:
         parser.error('refresh interval must be positive and DNS count non-negative')
-    if args.demo:
-        if args.include_only:
-            parser.error('--demo cannot be combined with --include-only')
-        args.resolve = False
-        if cli_args == ['--demo']:
-            args.time = 1
     try:
         args.include_only = tuple(network for target in args.include_only for network in parse_ip_cidr_or_domain(target))
     except argparse.ArgumentTypeError as exc:
@@ -1973,7 +2040,7 @@ def main():
 
     # Socket creation - platform specific
     s = None
-    if IS_LINUX and not args.demo:
+    if IS_LINUX:
         if IS_ROOT and not args.poll:
             try:
                 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
@@ -1983,13 +2050,13 @@ def main():
                 sys.exit(1)
         else:
             RUN_UNPRIVILEGED = True
-    elif IS_MACOS and not args.demo:
+    elif IS_MACOS:
         # For macOS, use tcpdump in privileged mode and psutil polling in unprivileged mode or with --poll.
         if IS_ROOT and not args.poll:
             print(f"Running on macOS - using BPF packet capture")
         else:
             RUN_UNPRIVILEGED = True
-    elif not args.demo:
+    else:
         print(f"Unsupported operating system: {platform.system()}")
         sys.exit(1)
 
@@ -1997,11 +2064,17 @@ def main():
         print("Polling mode requires psutil. Install it with: pip install psutil")
         sys.exit(1)
 
+    # Under sudo the capture already sees everything, so hostname
+    # resolution and high-port consolidation are on by default there.
+    if IS_ROOT:
+        args.resolve = True
+        args.merge_highport_sockets = True
 
-    tracker = ConnectionTracker(unprivileged_mode=RUN_UNPRIVILEGED, privileged_poll=(RUN_UNPRIVILEGED and IS_ROOT))
-    if args.demo:
-        demo_sample(tracker)
-        tracker._update_bandwidth_measurements()
+
+    tracker = ConnectionTracker(
+        unprivileged_mode=RUN_UNPRIVILEGED,
+        privileged_poll=(RUN_UNPRIVILEGED and IS_ROOT),
+    )
     shortcuts_enabled = enable_keyboard_shortcuts()
     next_sample = time.monotonic() + args.time
     last_size = None
@@ -2031,14 +2104,12 @@ def main():
             if select.select([sys.stdin], [], [], 0)[0]:
                 keys = os.read(sys.stdin.fileno(), 64).decode('ascii', 'ignore')
                 keys = keys.replace('\033[A', 'k').replace('\033[B', 'j')
-                for key in keys.lower():
-                    if key == 'q':
+                for key in keys:
+                    if key == 'Q':
                         sys.exit(0)
-                    redraw |= tracker.handle_key(key)
+                    redraw |= tracker.handle_key(key.lower())
         now = time.monotonic()
         if now >= next_sample:
-            if args.demo:
-                demo_sample(tracker)
             tracker._update_bandwidth_measurements()
             next_sample = now + args.time
             redraw = True
@@ -2051,14 +2122,6 @@ def main():
     signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
     if shortcuts_enabled:
         atexit.register(lambda: print('\033[0m'))
-
-    if args.demo:
-        if not shortcuts_enabled:
-            print_report()
-            return
-        tick()
-        while True:
-            signal.pause()
 
     if RUN_UNPRIVILEGED:
         mode_label = "polling (root)" if IS_ROOT else "polling"
@@ -2092,7 +2155,7 @@ def main():
         if tracker.unpriv_monitor_interface:
             print(f"{Colors.YELLOW}Polling mode scoped to interface: {tracker.unpriv_monitor_interface}{Colors.RESET}")
     if shortcuts_enabled:
-        print(f"{Colors.YELLOW}Press ? for keyboard shortcuts or q to quit.{Colors.RESET}")
+        print(f"{Colors.YELLOW}Press ? for keyboard shortcuts or Q to quit.{Colors.RESET}")
     print(f"{Colors.GREEN}Generating reports every {args.time} seconds...{Colors.RESET}")
 
     # Unprivileged polling mode (Linux/macOS userland path)
@@ -2177,7 +2240,7 @@ def main():
                                             result = parse_tcp(transport_packet)
                                             if result[0] is not None:
                                                 src_port, dst_port = result
-                                                tracker.add_packet(protocol, src_addr, src_port, dst_addr, dst_port, ip_total_len)
+                                                tracker.add_packet(protocol, src_addr, src_port, dst_addr, dst_port, ip_total_len, transport_packet)
                                         elif protocol == 17:  # UDP
                                             result = parse_udp(transport_packet)
                                             if result[0] is not None:

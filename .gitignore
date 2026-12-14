@@ -1,2 +1,5 @@
-/build/
 __pycache__/
+*.pyc
+.open-cursor/
+._*
+_screenshot00.webp

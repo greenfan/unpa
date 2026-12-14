@@ -1,13 +1,8 @@
 import contextlib
 import io
 import os
-import pty
 import re
-import select
 import struct
-import subprocess
-import sys
-import termios
 import time
 import unittest
 from types import SimpleNamespace
@@ -16,16 +11,38 @@ from unittest.mock import patch
 import unpa
 
 
+def _seed_sample(tracker):
+    names = ('api', 'assets', 'updates', 'status', 'cdn', 'mail', 'docs', 'auth')
+    now = time.time()
+    for i, name in enumerate(names):
+        addr = f'192.0.2.{i + 1}'
+        key = (6, '198.51.100.5', 49000 + i, addr, 443)
+        stats = tracker.connections[key]
+        packets = 2 + (i * 7) % 29
+        stats[0] += packets * 1024
+        stats[1] += packets
+        stats[2] = {'process': ('browser', 'updater', 'client')[i % 3]}
+    recent = tracker.dns_tracker.recent_dns
+    for n in reversed(range(len(names))):
+        i = (-n) % len(names)
+        answers = [f'192.0.2.{i + 1}'] if i != 3 else []
+        if i % 2 == 0:
+            answers.append('203.0.113.18')
+        recent.appendleft({
+            'query': names[i] + '.example.test', 'answers': answers, 'time': now - n
+        })
+
+
 class DashboardTests(unittest.TestCase):
     def setUp(self):
-        options = SimpleNamespace(demo=True, resolve=False, merge_highport_sockets=False)
+        options = SimpleNamespace(resolve=False, merge_highport_sockets=False)
         args = patch.object(unpa, 'args', options, create=True)
         args.start()
         self.addCleanup(args.stop)
         self.monitor = unpa.ConnectionTracker()
         self.view = self.monitor.dns_view
         self.dns = self.monitor.dns_tracker
-        unpa.demo_sample(self.monitor)
+        _seed_sample(self.monitor)
 
     def draw(self, columns=80, lines=24, **options):
         out = io.StringIO()
@@ -79,15 +96,6 @@ class DashboardTests(unittest.TestCase):
         self.assertFalse(self.monitor.handle_key('d'))
         self.assertNotIn('DNS  LIVE', self.draw())
 
-    def test_demo_never_needs_a_socket(self):
-        with patch.object(sys, 'argv', ['unpa', '--demo']), \
-                patch('socket.socket', side_effect=AssertionError), \
-                patch('socket.getaddrinfo', side_effect=AssertionError), \
-                patch('unpa.enable_keyboard_shortcuts', return_value=False), \
-                patch('signal.signal'), contextlib.redirect_stdout(io.StringIO()) as out:
-            unpa.main()
-        self.assertIn('synthetic', out.getvalue())
-
     def test_dns_answer_after_question(self):
         header = struct.pack('!6H', 1, 0x8180, 1, 1, 0, 0)
         question = b'\x03api\x04test\x00' + struct.pack('!HH', 1, 1)
@@ -95,44 +103,3 @@ class DashboardTests(unittest.TestCase):
         reply = unpa.parse_dns(bytes(8) + header + question + answer)
         self.assertEqual(reply['query'], 'api.test')
         self.assertEqual(reply['answers'], ['192.0.2.5'])
-
-    def test_interactive_demo(self):
-        try:
-            master, slave = pty.openpty()
-        except OSError:
-            self.skipTest('No pseudo-terminal available')
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, slave)
-        original = termios.tcgetattr(slave)
-        env = dict(os.environ, COLUMNS='90', LINES='24')
-        with subprocess.Popen([sys.executable, unpa.__file__, '--demo', '-t', '30'],
-                              stdin=slave, stdout=slave, stderr=slave, env=env) as proc:
-            try:
-                for key, expected in [('', 'synthetic'), ('d', 'Reply 1/8'),
-                                      ('j', 'Reply 2/8'), ('p', 'Reply 1/8'),
-                                      ('?', 'Keyboard guide'), ('?', 'Reply'),
-                                      ('d', 'synthetic'), ('g', 'grouped')]:
-                    os.write(master, key.encode())
-                    end = time.monotonic() + 3
-                    buf = b''
-                    while time.monotonic() < end:
-                        if select.select([master], [], [], .2)[0]:
-                            buf += os.read(master, 65536)
-                        elif expected.encode() in buf:
-                            break
-                    self.assertIn(expected.encode(), buf)
-                os.write(master, b'q')
-                # macOS TCSADRAIN waits for the terminal to consume the final newline.
-                deadline = time.monotonic() + 3
-                while proc.poll() is None and time.monotonic() < deadline:
-                    if select.select([master], [], [], .1)[0]:
-                        os.read(master, 65536)
-                self.assertEqual(proc.wait(timeout=3), 0)
-                restored = termios.tcgetattr(slave)
-                # Darwin can set PENDIN when re-entering canonical mode.
-                mask = termios.ICANON | termios.ECHO | termios.ISIG
-                self.assertEqual(original[3] & mask, restored[3] & mask)
-                self.assertEqual(original[6], restored[6])
-            finally:
-                if proc.poll() is None:
-                    proc.terminate()
