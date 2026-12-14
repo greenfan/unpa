@@ -1,84 +1,65 @@
+# UNPA NetHound
 
+**A terminal network monitor for Linux and macOS.** See traffic rates, group connections by process, and read recent DNS replies without leaving the terminal.
 
-**unpa.py network protocol analyzer**
-# Be like water, my friend. Flow with the network.
+UNPA started as a way to check throughput on a VyOS firewall. Today the repository contains two independent programs: a single-file Python monitor and a [native Linux eBPF flow monitor](docs/EBPF.md). The Python program does not load eBPF.
 
-UNPA NetHound: single-file real-time terminal network analyzer. Run as root/sudo for privileged capture; run unprivileged and it automatically falls back to the psutil-based analyzer. Pure Python stdlib, with psutil only for the unprivileged path. Linux raw sockets (post-softIRQ). macOS tcpdump fallback.
+## Try the interface in 30 seconds
 
-## Installation
-
-### pip
-```bash
-pip install unpa
-sudo unpa
-```
-
-### Homebrew (macOS/Linux)
-```bash
-brew install greenfan/tools/unpa
-sudo unpa
-```
-
-### From source
-```bash
+```sh
 git clone https://github.com/greenfan/unpa.git
-cd unpa && sudo python3 unpa.py
+cd unpa
+python3 unpa.py --demo
 ```
 
-## Features
-- Ethernet/IPv4/IPv6 + TCP/UDP/ICMP/DNS parsing.
-- Connection tracking: bytes/pkts by proto/IP/port.
-- Intuitive DNS query display
-- Intuitive filters: local/LAN/extra IPs, processes, groups.
-- Compact tui: All based in the terminal. No other interface needed.
-- Linux/macOS. Featuring both linux and macOS socket tracing and polling, for unprivileged usage, as well as a more comprehensive set of tracing capability if run as root.
-- Designed initially to track active throughput from the CLI on a VyOS firewall. This can be used on virtually any linux/unix system, with python3
+The demo uses synthetic `.test` names and documentation addresses. It needs no network access, elevated privileges, or third-party packages. Use an interactive terminal; redirected demo output produces one snapshot.
 
-### Synopsis
-```bash
-sudo python3 unpa.py [flags]
+Press **d** to open DNS, **j** to hold the list and select an older reply, then **p** to resume. Press **d** again to return to traffic. Try **g** to switch grouping and **?** for help.
+
+## Choose a data source
+
+- **Python · polling** — Run without root. `psutil` supplies socket information and interface counters. Per-connection packet counts are estimates, not measured packet totals. No DNS reply panel.
+- **Python · capture** — When run with elevated privileges, Python uses Linux raw sockets or macOS `tcpdump`. This is the edition with the DNS panel. Process attribution depends on OS visibility and timing.
+- **[Native · Linux eBPF](docs/EBPF.md)** — A separate C executable for per-interface and namespace accounting, flow history and JSON output. It does not provide DNS or process attribution. Build it separately; it isn't part of the Python wheel.
+
+Only monitor systems and traffic you're authorized to observe. Prefer polling when you don't need packet data.
+
+## Install the Python edition from this checkout
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install '.[process]'
+unpa -o
 ```
 
-If no flags are given, default behavior is: `python3 unpa.py` → `-t1 -n -e -g -r`
+`-o` alone refreshes every second, excludes local-only traffic and groups by process without reverse lookups. Running with no arguments also enables LAN filtering and hostname resolution. Resolution can generate outbound requests. For a specific refresh interval, use `unpa -t 2 -g`. See `unpa --help` for all filters and defaults.
 
-`-o` alone → `-t1 -n -g`
+## Keyboard guide · Python
 
-## Flags
-| Flag | Description |
-|------|-------------|
-| `-n` | No localhost (127.0.0.0/24) |
-| `-e` | No LAN (RFC1918; DNS bypass) |
-| `-ee CIDR/IP` | Extra excludes (repeatable) |
-| `-ii CIDR/IP/DOMAIN` | Include only (repeatable; resolves domains) |
-| `-nodns` | Filter DNS like LAN |
-| `-t SEC` | Refresh (def:10) |
-| `-c N` | Max lines (def:20) |
-| `-p NAME` | Process filter |
-| `-g` | Group by process |
-| `-d N` | DNS lines (def:5) |
-| `-xx` | Truncate 60 lines |
-| `-r` | Resolve IPs |
-| `-i IFACE` | Interface (en0/eth0) |
-| `-o` | Quick: `-t1 -n -g` (solo) |
+- **?** Show or dismiss help. **q** Quit.
+- **g** Switch between process groups and individual connections.
+- **x** Switch between a fitted dashboard and scrolling reports.
+- **–** (minus key) Expand or collapse the dashboard DNS list. `-d N` sets the compact row count; `-d 0` hides it.
+- **d** Open or close the dedicated DNS view. **r** Include or hide reverse names.
+- **j / k** Select older / newer replies. Moving freezes the visible list, not collection.
+- **p** Hold or resume the DNS view. Returning to the dashboard also resumes it.
 
-**Key**: `-` toggles DNS panel (compact ↔ expand).
+### Reading DNS replies
 
-## Examples
-```bash
-sudo python3 unpa.py          # Default hunt
-sudo python3 unpa.py -o       # Quick groups
-sudo python3 unpa.py -t2 -g -r
-sudo python3 unpa.py -ee 208.10.10.11 -ee 207.10.0.0/16
-sudo python3 unpa.py -ii google.com -g -r
-sudo python3 unpa.py -e -nodns
+The dashboard puts DNS beside traffic on wide screens and underneath on smaller ones. The DNS view shows the selected name and additional answers below the list.
+
+`+2` means two more IPv4 answers were recorded. `—` means no IPv4 answer was recorded, **not** that the domain failed to resolve. This view covers the latest 20 recorded replies, before reverse-name filtering. It reads classic UDP DNS on port 53, not encrypted DNS, DNS over TCP, or IPv6 answer records. It isn't a complete DNS audit log.
+
+## Development
+
+```sh
+python3 -m unittest discover -s tests
 ```
 
-## Notes
-- Root for raw capture.
-- Fork/tweak. See `tcpdump_raw_parser` branch.
-- Hunt anomalies. Stay formless.
+Python UI tests use synthetic records. See the [native guide](docs/EBPF.md) for Linux build checks and accounting limits.
 
-## Screenshots
+## Earlier Python interface
 
 <p align="center">
   <img src="./_screenshot00.png" alt="UNPA privileged monitor showing live DNS queries and per-process traffic" width="31%" />

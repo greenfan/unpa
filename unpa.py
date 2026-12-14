@@ -25,6 +25,7 @@ import atexit
 import io
 import contextlib
 import shutil
+import textwrap
 try:
     import psutil
 except ImportError:
@@ -182,7 +183,9 @@ def parse_dns(packet):
         is_response = (flags & 0x8000) != 0
         question_count = struct.unpack('!H', dns_data[4:6])[0]
         answer_count = struct.unpack('!H', dns_data[6:8])[0]
-        query_name, offset = extract_dns_name(dns_data, 12)
+        # The name reader returns bytes consumed, not an absolute position.
+        query_name, consumed = extract_dns_name(dns_data, 12)
+        offset = 12 + consumed
         if offset + 4 <= len(dns_data):
             query_type, query_class = struct.unpack('!HH', dns_data[offset:offset+4])
             answers = []
@@ -235,7 +238,8 @@ def extract_dns_name(data, offset):
         if offset + length > len(data):
             break
         label = data[offset:offset+length]
-        name_parts.append(label.decode('utf-8', errors='ignore'))
+        # DNS labels are untrusted terminal data, including in the detail pane.
+        name_parts.append(''.join(chr(b) if 33 <= b <= 126 else '?' for b in label))
         offset += length
     return '.'.join(name_parts), offset + 1 - original_offset
 
@@ -736,6 +740,88 @@ class DnsTracker:
     def get_recent_queries(self, count=5):
         return list(self.recent_dns)[:count]
 
+class DnsView:
+    """Presentation state only. Browsing freezes a copy of the bounded reply list."""
+
+    def __init__(self):
+        self.focused = False
+        self.expanded = False
+        self.snapshot = None
+        self.cursor = 0
+        self.reverse = False
+
+    def entries(self, tracker):
+        rows = self.snapshot if self.snapshot is not None else tracker.get_recent_queries(tracker.max_entries)
+        if self.reverse:
+            return rows
+        return [row for row in rows if not row['query'].lower().rstrip('.').endswith(
+            ('.in-addr.arpa', '.ip6.arpa'))]
+
+    def handle(self, key, tracker):
+        if key == 'd':
+            self.focused = not self.focused
+            self.snapshot = None
+            self.cursor = 0
+        elif key == '-':
+            self.expanded = not self.expanded
+        elif key == 'r':
+            self.reverse = not self.reverse
+            self.cursor = 0
+        elif self.focused and key in ('j', 'k', 'p'):
+            if key == 'p' and self.snapshot is not None:
+                self.snapshot = None
+                self.cursor = 0
+            else:
+                if self.snapshot is None:
+                    self.snapshot = tracker.get_recent_queries(tracker.max_entries)
+                self.cursor += {'j': 1, 'k': -1, 'p': 0}[key]
+                self.cursor = max(0, min(self.cursor, len(self.entries(tracker)) - 1))
+        else:
+            return False
+        return True
+
+    def render(self, tracker, width, height):
+        rows = self.entries(tracker)
+        state = 'HOLD' if self.snapshot is not None else 'LIVE'
+        color = Colors.SPEED_SUNSET if self.snapshot is not None else Colors.MOSS_GREEN
+        ptr = 'reverse on' if self.reverse else 'reverse off'
+        title = f"DNS  {state}  {len(rows)} {'reply' if len(rows) == 1 else 'replies'}  ·  {ptr}"
+        lines = [f"{Colors.BOLD}{color}{title}{Colors.RESET}"]
+        if not rows:
+            lines.append("Waiting for DNS replies" if self.snapshot is None else "Empty snapshot · p resume")
+            return lines[:height]
+
+        detail = []
+        if self.focused and height >= 6:
+            row = rows[self.cursor]
+            detail = textwrap.wrap(row['query'], width) + textwrap.wrap(
+                ', '.join(row['answers']) or 'No IPv4 answer recorded', width)
+            limit = min(height // 2, height - 4)
+            if len(detail) > limit:
+                detail = detail[:limit - 1] + ['… more answers or name text']
+            detail.insert(0, f"{Colors.HEADER_MOSS}── Reply {self.cursor+1}/{len(rows)} {Colors.RESET}")
+        show_time = width >= 48
+        prefix = '  ' if self.focused else ''
+        time_label = 'TIME     ' if show_time else ''
+        name_width = max(5, width - len(prefix + time_label) - 21)
+        if height >= 3:
+            lines.append(f"{Colors.GREY}{prefix}{time_label}{'NAME':<{name_width}}  IPv4 ANSWER{Colors.RESET}")
+        capacity = max(1, height - len(lines) - len(detail))
+        start = max(0, self.cursor - capacity + 1)
+        for i, row in enumerate(rows[start:start + capacity], start):
+            answers = row['answers']
+            answer = answers[0] if answers else '—'
+            if len(answers) > 1:
+                answer += f" +{len(answers)-1}"
+            stamp = time.strftime('%H:%M:%S ', time.localtime(row['time'])) if show_time else ''
+            selected = self.focused and i == self.cursor
+            name = truncate_visible(row['query'], name_width)
+            marker = '› ' if selected else prefix
+            ink = Colors.SPEED_SUNSET if selected else Colors.CYAN
+            lines.append(f"{ink}{marker}{stamp}{name:<{name_width}}  {Colors.YELLOW}{answer}{Colors.RESET}")
+        return (lines + detail)[:height]
+
+
 class ConnectionTracker:
     def __init__(self, unprivileged_mode=False):
         self.unprivileged_mode = unprivileged_mode
@@ -755,11 +841,13 @@ class ConnectionTracker:
         self.peak_total_bw = 0
         self.idle_toggle = defaultdict(int)
         self.ip_cache = {}
-        self.expand_dns_queries = True
+        self.dns_view = DnsView()
+        self.show_help = False
+        self.group_override = False
         self.truncation_enabled = True
         self.last_unpriv_poll_time = time.time()
         self.unpriv_prev_io = defaultdict(lambda: (0, 0))
-        self.unpriv_monitor_interface = self._resolve_unprivileged_interface()
+        self.unpriv_monitor_interface = self._resolve_unprivileged_interface() if unprivileged_mode else None
         self.unpriv_monitor_addrs = self._get_interface_addresses(self.unpriv_monitor_interface)
         # Packet counts in unprivileged mode come from interface packet deltas.
         # psutil.Process().io_counters() reports disk I/O, not network I/O, so it must not be used here.
@@ -1313,12 +1401,28 @@ class ConnectionTracker:
         )
         return display
 
+    def handle_key(self, key):
+        if key == '?':
+            self.show_help = not self.show_help
+        elif self.show_help:
+            self.show_help = False
+        elif key == 'x':
+            self.truncation_enabled = not self.truncation_enabled
+        elif key == 'g':
+            self.group_override = not self.group_override
+        elif not self.unprivileged_mode:
+            return self.dns_view.handle(key, self.dns_tracker)
+        else:
+            return False
+        return True
+
     def print_report(self, count=20, process_filter=None, group_by_process=False, dns_count=5, line_limit=None, no_truncation=False):
+        no_truncation = no_truncation and not (self.show_help or self.dns_view.focused)
         if no_truncation:
             timestamp = time.strftime("%H:%M:%S")
             print(f"\n{Colors.GREY}--- report refresh {timestamp} ---{Colors.RESET}")
         else:
-            print("\033c", end="")
+            print("\033[H", end="")
         buffer = io.StringIO()
         with contextlib.redirect_stdout(buffer):
             self._render_report_content(count, process_filter, group_by_process, dns_count, line_limit, no_truncation)
@@ -1345,17 +1449,27 @@ class ConnectionTracker:
         max_width = 148
         content_width = max(visible_text_len(line) for line in lines)
         content_width = max(min_width, min(max_width, content_width))
+        if clip_to_terminal:
+            content_width = max(1, min(content_width, term_size.columns - 5))
         border_color = Colors.GREY
 
-        print(f"{border_color}╭{'─' * (content_width + 2)}╮{Colors.RESET}")
+        clear = '\033[K' if clip_to_terminal else ''
+        print(f"{border_color}╭{'─' * (content_width + 2)}╮{Colors.RESET}{clear}")
         for line in lines:
-            print(f"{border_color}│{Colors.RESET} {fit_visible(line, content_width)} {border_color}│{Colors.RESET}")
-        print(f"{border_color}╰{'─' * (content_width + 2)}╯{Colors.RESET}")
+            print(f"{border_color}│{Colors.RESET} {fit_visible(line, content_width)} {border_color}│{Colors.RESET}{clear}")
+        print(f"{border_color}╰{'─' * (content_width + 2)}╯{Colors.RESET}{clear}")
         if sticky_footer:
+            sys.stdout.write('\033[J')
             self._print_bottom_footer(term_size)
 
     def _print_bottom_footer(self, term_size):
-        footer_plain = f" xxx I unpa nethound version {APP_VERSION} I xxx "
+        footer_plain = '? help  q quit  g group  x scroll'
+        if self.show_help:
+            footer_plain = '? close help  q quit'
+        elif self.dns_view.focused:
+            footer_plain = 'd back  j/k move  p hold/live  r reverse  ? help  q quit'
+        elif not self.unprivileged_mode:
+            footer_plain = 'd DNS  - expand  ' + footer_plain
         footer_width = len(footer_plain)
         if term_size.columns <= 2:
             return
@@ -1369,7 +1483,28 @@ class ConnectionTracker:
         sys.stdout.flush()
 
     def _render_report_content(self, count=20, process_filter=None, group_by_process=False, dns_count=5, line_limit=None, no_truncation=False):
-        self._update_bandwidth_measurements()
+        term = shutil.get_terminal_size(fallback=(160, 40))
+        width = max(1, min(148, term.columns - 5))
+        if self.show_help:
+            print(f"{Colors.BOLD}UNPA NetHound  /  Keyboard guide{Colors.RESET}")
+            print("g     Group by process or show individual connections")
+            print("x     Switch between fitted and scrolling output")
+            if not self.unprivileged_mode:
+                print("d     Open DNS replies or return to traffic")
+                print("-     Expand or collapse the dashboard DNS list")
+                print("j/k   Browse older/newer replies in DNS view (holds list)")
+                print("p     Hold DNS list or resume live updates; capture continues")
+                print("r     Include or hide reverse DNS names")
+                print("+N    Additional IPv4 answers · — means none recorded")
+            else:
+                print("Polling estimates traffic; DNS replies require packet capture.")
+            print("?     Close help     q     Quit")
+            return
+        if self.dns_view.focused:
+            for line in self.dns_view.render(self.dns_tracker, width, max(1, term.lines - 3)):
+                print(line)
+            return
+        group_by_process ^= self.group_override
         duration = time.time() - self.start_time
         filtered_connections = list(self.connections.items())
         if process_filter:
@@ -1388,9 +1523,12 @@ class ConnectionTracker:
         lines_printed = 0
         box_width = 80
         left_inner_width = box_width - 2
-        right_panel_width = 42
-        title = "UNPA NetHound Unprivileged Traffic Monitor" if self.unprivileged_mode else "UNPA NetHound Privileged Traffic Monitor"
-        centered_title = title.center(box_width - 2)
+        mode = 'POLLING · estimated' if self.unprivileged_mode else 'CAPTURE'
+        if args.demo:
+            mode = 'DEMO · synthetic'
+        layout = 'grouped' if group_by_process else 'flat'
+        title = f"UNPA NetHound  /  {mode}  /  {layout}"
+        centered_title = title.center(min(width, box_width) - 2)
         print(f"{Colors.BOLD}{Colors.HEADER_MOSS}{Colors.UNDERLINE} {centered_title}{Colors.RESET}")
         lines_printed += 1
 
@@ -1428,45 +1566,24 @@ class ConnectionTracker:
         left_rows.append(f"{Colors.BOLD}{Colors.HEADER_MOSS}│{Colors.RESET}{pad_visible(conn_str, left_inner_width)}{Colors.BOLD}{Colors.HEADER_MOSS}│{Colors.RESET}")
         left_rows.append(f"{Colors.BOLD}{Colors.HEADER_MOSS}└{'─' * (box_width - 2)}┘{Colors.RESET}")
 
-        # Build right DNS panel rows (shown in header area only in privileged mode).
-        base_header_rows = len(left_rows)
-        min_combined_rows = base_header_rows
-        if self.unprivileged_mode:
-            right_rows = []
-            total_rows = len(left_rows)
+        side_by_side = width >= box_width + 48
+        if width < box_width:
+            left_rows = [duration_str, total_str, rates_str, conn_str]
+        right_rows = []
+        if not self.unprivileged_mode and (dns_count > 0 or self.dns_view.expanded):
+            panel_width = width - box_width - 2 if side_by_side else width
+            limit = max(12, dns_count) if self.dns_view.expanded else dns_count
+            room = term.lines - 7 - (0 if side_by_side else len(left_rows))
+            height = limit + 2 if no_truncation else max(1, min(limit + 2, room))
+            right_rows = self.dns_view.render(self.dns_tracker, panel_width, height)
+        if side_by_side and right_rows:
+            left_rows += [''] * max(0, len(right_rows) - len(left_rows))
+            right_rows += [''] * (len(left_rows) - len(right_rows))
+            header = [f"{fit_visible(left, box_width)}  {right}" for left, right in zip(left_rows, right_rows)]
         else:
-            panel_query_count = max(dns_count, 12) if self.expand_dns_queries else 5
-            # Hide PTR reverse lookups from display (in-addr.arpa), then backfill with next entries.
-            all_recent_queries = self.dns_tracker.get_recent_queries(self.dns_tracker.max_entries)
-            recent_queries = [
-                query for query in all_recent_queries
-                if 'in-addr.arpa' not in query.get('query', '').lower()
-            ][:panel_query_count]
-            shown_query_count = min(len(recent_queries), panel_query_count)
-            dns_header = f"{Colors.BOLD}{Colors.MOSS_GREEN}Latest DNS Queries{Colors.RESET}"
-            if self.expand_dns_queries and shown_query_count > 5:
-                dns_header += f" {Colors.SOFT_OLIVE}press \"-\" to show less {Colors.RESET}"
-            elif not self.expand_dns_queries:
-                dns_header += f" {Colors.SOFT_OLIVE}press \"-\" to expand{Colors.RESET}"
-            right_rows = [dns_header]
-            if recent_queries:
-                for query in recent_queries:
-                    timestamp = time.strftime("%H:%M:%S", time.localtime(query['time']))
-                    answer = query['answers'][0] if query['answers'] else "-"
-                    dns_line = f"{timestamp} {query['query']} -> {answer}"
-                    right_rows.append(f"{Colors.CYAN}{truncate_visible(dns_line, right_panel_width)}{Colors.RESET}")
-            else:
-                right_rows.append(f"{Colors.GREY}(no recent DNS queries){Colors.RESET}")
-            # Dynamic bump: <5 queries => no bump, 5 => +1, 6 => +2 ... up to 12 => +8.
-            extra_rows = max(0, shown_query_count - 4)
-            min_combined_rows = base_header_rows + extra_rows
-            total_rows = max(len(left_rows), len(right_rows), min_combined_rows)
-        for idx in range(total_rows):
-            left = left_rows[idx] if idx < len(left_rows) else ""
-            left_padded = fit_visible(left, box_width)
-            right = right_rows[idx] if idx < len(right_rows) else ""
-            right_padded = pad_visible(right, right_panel_width)
-            print(f"{left_padded}  {right_padded}")
+            header = left_rows + right_rows
+        for row in header:
+            print(row)
             lines_printed += 1
 
         if line_limit and lines_printed >= line_limit:
@@ -1500,6 +1617,7 @@ class ConnectionTracker:
         )
 
     def _print_flat_list(self, sorted_connections, display_current_bandwidths, display_histories, count, line_limit=None, lines_printed=0):
+        width = shutil.get_terminal_size(fallback=(160, 40)).columns - 5
         if line_limit:
             lines_printed += 1
             if lines_printed >= line_limit:
@@ -1538,7 +1656,17 @@ class ConnectionTracker:
             else:
                 src_display = src_display[:endpoint_width]
                 dst_display = dst_display[:endpoint_width]
-            if proto in (6, 17):
+            if width < 120 and self.truncation_enabled:
+                # Preserve rates on laptops instead of clipping the entire right side.
+                label = process_display + ' ' if width >= 75 else ''
+                cell = max(6, (width - visible_text_len(label + proto_display + current_bw_display) - 5) // 2)
+                endpoints = []
+                for host, port in ((src_display, src_port), (dst_display, dst_port)):
+                    suffix = f":{port}" if proto in (6, 17) else ''
+                    endpoints.append(fit_visible(host, cell - len(suffix)).rstrip() + suffix)
+                print(f"{proto_color}{proto_display}{Colors.RESET} {label}"
+                      f"{endpoints[0]:<{cell}} ↔ {endpoints[1]:<{cell}} {current_bw_display}")
+            elif proto in (6, 17):
                 print(f"{proto_color}{proto_display}{Colors.RESET} Src: {Colors.CYAN}{src_display:20}:{src_port:<9}{Colors.RESET}  {Colors.WHITE}⥄{Colors.RESET}  "
                       f"Dst: {Colors.CYAN}{dst_display:20}:{dst_port:<9}{Colors.RESET}  "
                       f"{process_display} "
@@ -1700,8 +1828,32 @@ class ConnectionTracker:
             lines_printed += 1
         return lines_printed
 
-def enable_keyboard_shortcuts(tracker):
-    if not sys.stdin.isatty():
+def demo_sample(tracker):
+    """Offline fixtures for exploring the TUI without network access."""
+    names = ('api', 'assets', 'updates', 'status', 'cdn', 'mail', 'docs', 'auth')
+    now = time.time()
+    step = int(now - tracker.start_time)
+    for i, name in enumerate(names):
+        addr = f'192.0.2.{i + 1}'
+        key = (6, '198.51.100.5', 49000 + i, addr, 443)
+        stats = tracker.connections[key]
+        packets = 2 + (step + i * 7) % 29
+        stats[0] += packets * 1024
+        stats[1] += packets
+        stats[2] = {'process': ('browser', 'updater', 'client')[i % 3]}
+    recent = tracker.dns_tracker.recent_dns
+    for n in reversed(range(1 if recent else len(names))):
+        i = (step - n) % len(names)
+        answers = [f'192.0.2.{i+1}'] if i != 3 else []
+        if i % 2 == 0:
+            answers.append('203.0.113.18')
+        recent.appendleft({
+            'query': names[i] + '.example.test', 'answers': answers, 'time': now - n
+        })
+
+
+def enable_keyboard_shortcuts():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return False
     fd = sys.stdin.fileno()
     try:
@@ -1718,24 +1870,6 @@ def enable_keyboard_shortcuts(tracker):
 
     atexit.register(restore_terminal_mode)
 
-    def key_listener():
-        while True:
-            try:
-                ready, _, _ = select.select([sys.stdin], [], [], 0.2)
-            except Exception:
-                break
-            if not ready:
-                continue
-            try:
-                key = sys.stdin.read(1)
-            except Exception:
-                continue
-            if key.lower() == 'x':
-                tracker.truncation_enabled = not tracker.truncation_enabled
-            elif key == '-' and not tracker.unprivileged_mode:
-                tracker.expand_dns_queries = not tracker.expand_dns_queries
-
-    threading.Thread(target=key_listener, daemon=True).start()
     return True
 
 
@@ -1744,7 +1878,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         prog='unpa',
-        description='UNPA NetHound privileged network traffic analyzer.',
+        description='UNPA NetHound · terminal traffic monitor for Linux and macOS.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Startup behavior:\n"
@@ -1760,10 +1894,12 @@ def main():
             "  unpa -ii google.com\n"
             "\n"
             "Runtime shortcuts:\n"
-            "  x -> toggle truncation on/off (off shows full scroll-safe output)\n"
-            "  - -> toggle DNS panel expansion (privileged mode only)\n"
+            "  ? help   q quit   g group by process   x scrolling output\n"
+            "  Capture: d DNS view   - expand panel   r reverse names\n"
+            "  DNS view: j/k older/newer   p hold/resume\n"
         ),
     )
+    parser.add_argument('--demo', action='store_true', help='Explore synthetic traffic and DNS replies without capture.')
     parser.add_argument('-n', '--no-local', action='store_true',
                         help='Exclude localhost-only traffic (localhost and 127.0.0.0/24).')
     parser.add_argument('-t', '--time', type=int, default=10,
@@ -1780,7 +1916,7 @@ def main():
                         help='Exclude LAN-to-LAN traffic in 192.168.0.0/16, 172.0.0.0/8, and 10.0.0.0/8. Port 53 bypass applies unless -nodns is set.')
     parser.add_argument('-ee', '--exclude-extra', action='append', default=[], type=parse_ip_or_cidr, metavar='IP_OR_CIDR',
                         help='Exclude additional IP/CIDR targets (repeatable), e.g. -ee 208.10.10.11 or -ee 207.10.0.0/16.')
-    parser.add_argument('-ii', '--include-only', action='append', default=[], type=parse_ip_cidr_or_domain, metavar='IP_CIDR_OR_DOMAIN',
+    parser.add_argument('-ii', '--include-only', action='append', default=[], metavar='IP_CIDR_OR_DOMAIN',
                         help='Capture only traffic matching these IP/CIDR/domain targets (repeatable). Domains resolve to current A/AAAA addresses.')
     parser.add_argument('-o', '--default-no-resolve', action='store_true',
                         help='Special startup switch: if this is the only arg, run -t 1 -n -g (no -r). Ignored when combined with other flags.')
@@ -1805,14 +1941,25 @@ def main():
     else:
         args = parser.parse_args()
 
-    args.include_only = tuple(network for group in args.include_only for network in group)
+    if args.time <= 0 or args.dns_count < 0:
+        parser.error('refresh interval must be positive and DNS count non-negative')
+    if args.demo:
+        if args.include_only:
+            parser.error('--demo cannot be combined with --include-only')
+        args.resolve = False
+        if cli_args == ['--demo']:
+            args.time = 1
+    try:
+        args.include_only = tuple(network for target in args.include_only for network in parse_ip_cidr_or_domain(target))
+    except argparse.ArgumentTypeError as exc:
+        parser.error(str(exc))
 
     IS_ROOT = (not hasattr(os, "geteuid")) or (os.geteuid() == 0)
     RUN_UNPRIVILEGED = False
 
     # Socket creation - platform specific
     s = None
-    if IS_LINUX:
+    if IS_LINUX and not args.demo:
         if IS_ROOT:
             try:
                 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
@@ -1822,13 +1969,13 @@ def main():
                 sys.exit(1)
         else:
             RUN_UNPRIVILEGED = True
-    elif IS_MACOS:
+    elif IS_MACOS and not args.demo:
         # For macOS, use tcpdump in privileged mode and psutil polling in unprivileged mode.
         if IS_ROOT:
             print(f"Running on macOS - using BPF packet capture")
         else:
             RUN_UNPRIVILEGED = True
-    else:
+    elif not args.demo:
         print(f"Unsupported operating system: {platform.system()}")
         sys.exit(1)
 
@@ -1838,9 +1985,14 @@ def main():
 
 
     tracker = ConnectionTracker(unprivileged_mode=RUN_UNPRIVILEGED)
-    shortcuts_enabled = enable_keyboard_shortcuts(tracker)
+    if args.demo:
+        demo_sample(tracker)
+        tracker._update_bandwidth_measurements()
+    shortcuts_enabled = enable_keyboard_shortcuts()
+    next_sample = time.monotonic() + args.time
+    last_size = None
 
-    def print_report(signum=None, frame=None):
+    def print_report():
         no_truncation = not tracker.truncation_enabled
         display_count = sys.maxsize if no_truncation else args.count
         line_limit = None
@@ -1852,11 +2004,47 @@ def main():
             line_limit,
             no_truncation=no_truncation,
         )
-        if signum == signal.SIGALRM:
-            signal.alarm(args.time)
 
-    signal.signal(signal.SIGALRM, print_report)
-    signal.signal(signal.SIGINT, lambda s, f: (print_report(), sys.exit(0)))
+    def tick(signum=None, frame=None):
+        # One-shot timer: never interrupt a render with another render. Key
+        # presses redraw immediately without advancing the bandwidth history.
+        nonlocal next_sample, last_size
+        redraw = False
+        if shortcuts_enabled:
+            size = shutil.get_terminal_size()
+            redraw = size != last_size
+            last_size = size
+            if select.select([sys.stdin], [], [], 0)[0]:
+                keys = os.read(sys.stdin.fileno(), 64).decode('ascii', 'ignore')
+                keys = keys.replace('\033[A', 'k').replace('\033[B', 'j')
+                for key in keys.lower():
+                    if key == 'q':
+                        sys.exit(0)
+                    redraw |= tracker.handle_key(key)
+        now = time.monotonic()
+        if now >= next_sample:
+            if args.demo:
+                demo_sample(tracker)
+            tracker._update_bandwidth_measurements()
+            next_sample = now + args.time
+            redraw = True
+        if redraw:
+            print_report()
+        delay = max(.01, next_sample - time.monotonic())
+        signal.setitimer(signal.ITIMER_REAL, min(.08, delay) if shortcuts_enabled else delay)
+
+    signal.signal(signal.SIGALRM, tick)
+    signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
+    if shortcuts_enabled:
+        atexit.register(lambda: print('\033[0m'))
+
+    if args.demo:
+        if not shortcuts_enabled:
+            print_report()
+            return
+        tick()
+        while True:
+            signal.pause()
 
     mode_label = "unprivileged" if RUN_UNPRIVILEGED else "privileged"
     print(f"{Colors.GREEN}UNPA NetHound v{APP_VERSION} {mode_label} monitor - Press Ctrl+C to exit{Colors.RESET}")
@@ -1886,14 +2074,12 @@ def main():
         if tracker.unpriv_monitor_interface:
             print(f"{Colors.YELLOW}Unprivileged mode scoped to interface: {tracker.unpriv_monitor_interface}{Colors.RESET}")
     if shortcuts_enabled:
-        print(f"{Colors.YELLOW}Press 'x' to toggle truncation on/off (off = full scroll-safe output){Colors.RESET}")
-    if shortcuts_enabled and not RUN_UNPRIVILEGED:
-        print(f"{Colors.YELLOW}Press '-' to expand or retract Latest DNS Queries (compact max: 5){Colors.RESET}")
+        print(f"{Colors.YELLOW}Press ? for keyboard shortcuts or q to quit.{Colors.RESET}")
     print(f"{Colors.GREEN}Generating reports every {args.time} seconds...{Colors.RESET}")
 
     # Unprivileged polling mode (Linux/macOS userland path)
     if RUN_UNPRIVILEGED:
-        signal.alarm(args.time)
+        tick()
         try:
             while True:
                 tracker.poll()
@@ -1929,7 +2115,7 @@ def main():
             bufsize=1
         )
 
-        signal.alarm(args.time)
+        tick()
 
         # Read from tcpdump and parse packets
         packet_buffer = b''
@@ -1985,13 +2171,13 @@ def main():
                 except Exception as e:
                     packet_buffer = b''
                     continue
-        except KeyboardInterrupt:
+        finally:
             tcpdump_process.terminate()
-            pass
+            tcpdump_process.wait()
 
     else:
         # Linux packet capture
-        signal.alarm(args.time)
+        tick()
         try:
             while True:
                 packet, addr = s.recvfrom(65535)

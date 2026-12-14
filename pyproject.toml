@@ -5,12 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "unpa"
 version = "0.6.2.1"
-description = "UNPA NetHound - Real-time terminal network analyzer"
+description = "Terminal network monitor for Linux and macOS with process grouping and live DNS views"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.7"
 authors = [{ name = "greenfan" }]
-keywords = ["network", "analyzer", "packet-capture", "terminal"]
+keywords = ["network-monitoring", "dns", "terminal", "linux", "macos"]
 classifiers = [
     "Environment :: Console",
     "Operating System :: POSIX :: Linux",
@@ -25,6 +25,8 @@ process = ["psutil"]
 
 [project.urls]
 Homepage = "https://github.com/greenfan/unpa"
+Documentation = "https://github.com/greenfan/unpa#readme"
+Issues = "https://github.com/greenfan/unpa/issues"
 
 [project.scripts]
 unpa = "unpa:main"
