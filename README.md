@@ -18,11 +18,18 @@ Press **d** to open DNS, **j** to hold the list and select an older reply, then 
 
 ## Choose a data source
 
-- **Python · polling** — Run without root. `psutil` supplies socket information and interface counters. Per-connection packet counts are estimates, not measured packet totals. No DNS reply panel.
-- **Python · capture** — When run with elevated privileges, Python uses Linux raw sockets or macOS `tcpdump`. This is the edition with the DNS panel. Process attribution depends on OS visibility and timing.
+- **Python · polling** — Default when run without root, or opt-in under `sudo` with `--poll`. `psutil` supplies socket information and interface counters. Per-connection packet counts are estimates, not measured packet totals. No DNS reply panel.
+- **Python · capture** — When run with elevated privileges (without `--poll`), Python uses Linux raw sockets or macOS `tcpdump`. This is the edition with the DNS panel. Process attribution depends on OS visibility and timing.
 - **[Native · Linux eBPF](docs/EBPF.md)** — A separate C executable for per-interface and namespace accounting, flow history and JSON output. It does not provide DNS or process attribution. Build it separately; it isn't part of the Python wheel.
 
 Only monitor systems and traffic you're authorized to observe. Prefer polling when you don't need packet data.
+
+### macOS and `sudo` notes
+
+- **Capture vs. polling under `sudo`** — `sudo unpa -o` runs `tcpdump`/BPF capture (terminal prompts for your password as usual). Pass `--poll` (`sudo unpa -o --poll`) to stay on `psutil` socket polling without spawning `tcpdump`.
+- **Cross-user visibility** — Root polling lists sockets across all users with real process names (such as system daemons); any socket without a visible owning process is labeled `(other user)`.
+- **Why polling counts bump together** — `psutil` exposes interface-level counters rather than per-socket packet totals, so polling spreads interface packet deltas across active sockets using heuristic weights. Use `sudo` capture (without `--poll`) for real per-connection counts.
+- **eBPF on macOS** — eBPF is Linux-only. On macOS, BPF capture via `tcpdump` (the default `sudo` path) is the platform equivalent.
 
 ## Install the Python edition from this checkout
 

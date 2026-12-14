@@ -823,8 +823,9 @@ class DnsView:
 
 
 class ConnectionTracker:
-    def __init__(self, unprivileged_mode=False):
+    def __init__(self, unprivileged_mode=False, privileged_poll=False):
         self.unprivileged_mode = unprivileged_mode
+        self.privileged_poll = privileged_poll
         self.connections = defaultdict(lambda: [0, 0, None])
         self.start_time = time.time()
         self.process_mapper = SocketProcessMapper()
@@ -1071,18 +1072,21 @@ class ConnectionTracker:
             )
             weighted_keys.append((key, weight))
             total_weight += weight
+            unattributed_label = '(other user)' if self.privileged_poll else 'Unknown'
             pid = conn_pid
             if pid:
                 proc_keys[pid].append(key)
-                if self.connections[key][2] is None:
+                if self.connections[key][2] is None or self.connections[key][2].get('process') == unattributed_label:
                     try:
                         pname = psutil.Process(pid).name()
                     except (psutil.NoSuchProcess, psutil.AccessDenied, PermissionError):
                         pname = None
                     if pname:
                         self.connections[key][2] = {'process': pname}
+                    elif self.connections[key][2] is None:
+                        self.connections[key][2] = {'process': unattributed_label}
             elif self.connections[key][2] is None:
-                self.connections[key][2] = {'process': 'Unknown'}
+                self.connections[key][2] = {'process': unattributed_label}
 
         net_io = self._snapshot_unprivileged_net_io()
         if net_io is not None and self.unpriv_prev_net_io is not None:
@@ -1523,7 +1527,10 @@ class ConnectionTracker:
         lines_printed = 0
         box_width = 80
         left_inner_width = box_width - 2
-        mode = 'POLLING · estimated' if self.unprivileged_mode else 'CAPTURE'
+        if self.unprivileged_mode:
+            mode = 'POLLING · root · estimated' if self.privileged_poll else 'POLLING · estimated'
+        else:
+            mode = 'CAPTURE'
         if args.demo:
             mode = 'DEMO · synthetic'
         layout = 'grouped' if group_by_process else 'flat'
@@ -1885,6 +1892,7 @@ def main():
             "  no arguments      -> runs with: -t 1 -n -e -g -r\n"
             "  -o only           -> runs with: -t 1 -n -g\n"
             "  -o with other args-> -o is ignored; provided args are used as-is\n"
+            "                       (--poll preserves no-arg and -o defaults)\n"
             "\n"
             "Examples:\n"
             "  unpa\n"
@@ -1900,6 +1908,8 @@ def main():
         ),
     )
     parser.add_argument('--demo', action='store_true', help='Explore synthetic traffic and DNS replies without capture.')
+    parser.add_argument('--poll', action='store_true',
+                        help='Use psutil socket polling instead of packet capture (e.g. under sudo on macOS without tcpdump).')
     parser.add_argument('-n', '--no-local', action='store_true',
                         help='Exclude localhost-only traffic (localhost and 127.0.0.0/24).')
     parser.add_argument('-t', '--time', type=int, default=10,
@@ -1932,12 +1942,16 @@ def main():
                         help='Show program version and exit.')
 
     cli_args = sys.argv[1:]
-    if len(cli_args) == 1 and cli_args[0] in ('-o', '--default-no-resolve'):
-        args = parser.parse_args(['-t', '1', '-n', '-g'])
+    has_poll = '--poll' in cli_args
+    base_cli_args = [arg for arg in cli_args if arg != '--poll']
+    if len(base_cli_args) == 1 and base_cli_args[0] in ('-o', '--default-no-resolve'):
+        expanded = ['-t', '1', '-n', '-g'] + (['--poll'] if has_poll else [])
+        args = parser.parse_args(expanded)
     elif len(cli_args) == 1 and cli_args[0] in ('-h', '--help'):
         args = parser.parse_args()
-    elif len(cli_args) == 0:
-        args = parser.parse_args(['-t', '1', '-n', '-e', '-g', '-r'])
+    elif len(base_cli_args) == 0:
+        expanded = ['-t', '1', '-n', '-e', '-g', '-r'] + (['--poll'] if has_poll else [])
+        args = parser.parse_args(expanded)
     else:
         args = parser.parse_args()
 
@@ -1960,7 +1974,7 @@ def main():
     # Socket creation - platform specific
     s = None
     if IS_LINUX and not args.demo:
-        if IS_ROOT:
+        if IS_ROOT and not args.poll:
             try:
                 s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(0x0003))
             except socket.error as e:
@@ -1970,8 +1984,8 @@ def main():
         else:
             RUN_UNPRIVILEGED = True
     elif IS_MACOS and not args.demo:
-        # For macOS, use tcpdump in privileged mode and psutil polling in unprivileged mode.
-        if IS_ROOT:
+        # For macOS, use tcpdump in privileged mode and psutil polling in unprivileged mode or with --poll.
+        if IS_ROOT and not args.poll:
             print(f"Running on macOS - using BPF packet capture")
         else:
             RUN_UNPRIVILEGED = True
@@ -1980,11 +1994,11 @@ def main():
         sys.exit(1)
 
     if RUN_UNPRIVILEGED and psutil is None:
-        print("Unprivileged mode requires psutil. Install it with: pip install psutil")
+        print("Polling mode requires psutil. Install it with: pip install psutil")
         sys.exit(1)
 
 
-    tracker = ConnectionTracker(unprivileged_mode=RUN_UNPRIVILEGED)
+    tracker = ConnectionTracker(unprivileged_mode=RUN_UNPRIVILEGED, privileged_poll=(RUN_UNPRIVILEGED and IS_ROOT))
     if args.demo:
         demo_sample(tracker)
         tracker._update_bandwidth_measurements()
@@ -2046,7 +2060,10 @@ def main():
         while True:
             signal.pause()
 
-    mode_label = "unprivileged" if RUN_UNPRIVILEGED else "privileged"
+    if RUN_UNPRIVILEGED:
+        mode_label = "polling (root)" if IS_ROOT else "polling"
+    else:
+        mode_label = "privileged"
     print(f"{Colors.GREEN}UNPA NetHound v{APP_VERSION} {mode_label} monitor - Press Ctrl+C to exit{Colors.RESET}")
     print(f"{Colors.CYAN}Running on: {platform.system()} {platform.release()}{Colors.RESET}")
     if args.no_local:
@@ -2070,9 +2087,10 @@ def main():
     if args.merge_highport_sockets:
         print(f"{Colors.YELLOW}Merging close-range high-port sockets enabled (-m){Colors.RESET}")
     if RUN_UNPRIVILEGED:
-        print(f"{Colors.YELLOW}Unprivileged mode enabled: packet counts are estimated from interface packet deltas and weighted by socket class/activity{Colors.RESET}")
+        poll_kind = "Privileged polling mode" if IS_ROOT else "Unprivileged polling mode"
+        print(f"{Colors.YELLOW}{poll_kind}: packet counts are estimated from interface packet deltas and weighted by socket class/activity{Colors.RESET}")
         if tracker.unpriv_monitor_interface:
-            print(f"{Colors.YELLOW}Unprivileged mode scoped to interface: {tracker.unpriv_monitor_interface}{Colors.RESET}")
+            print(f"{Colors.YELLOW}Polling mode scoped to interface: {tracker.unpriv_monitor_interface}{Colors.RESET}")
     if shortcuts_enabled:
         print(f"{Colors.YELLOW}Press ? for keyboard shortcuts or q to quit.{Colors.RESET}")
     print(f"{Colors.GREEN}Generating reports every {args.time} seconds...{Colors.RESET}")
