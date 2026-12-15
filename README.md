@@ -1,52 +1,60 @@
 # UNPA NetHound
 
-**A terminal network monitor for Linux and macOS.** See traffic rates, group connections by process, and read recent DNS replies without leaving the terminal.
+A terminal network monitor for Linux and macOS. See which processes are using bandwidth, where they connect, and how traffic changes over time.
 
-UNPA started as a way to check throughput on a VyOS firewall. Today the repository contains two independent programs: a single-file Python monitor and a [native Linux eBPF flow monitor](docs/EBPF.md). The Python program does not load eBPF.
+UNPA started as a way to check throughput on a VyOS firewall. The Python monitor lives in [one file](unpa.py). For interface and namespace accounting on Linux, there’s a separate [native eBPF monitor](docs/EBPF.md).
 
-## Choose a data source
+## Quick start
 
-- **Python · polling** — Default when run without root, or opt-in under `sudo` with `--poll`. `psutil` supplies socket information and interface counters. Per-connection packet counts are estimates, not measured packet totals. No DNS reply panel.
-- **Python · capture** — When run with elevated privileges (without `--poll`), Python uses Linux raw sockets or macOS `tcpdump`. This is the edition with the DNS panel. Process attribution depends on OS visibility and timing.
-- **[Native · Linux eBPF](docs/EBPF.md)** — A separate C executable for per-interface and namespace accounting, flow history and JSON output. It does not provide DNS or process attribution. Build it separately; it isn't part of the Python wheel.
-
-Only monitor systems and traffic you're authorized to observe. Prefer polling when you don't need packet data.
-
-### macOS and `sudo` notes
-
-- **Capture vs. polling under `sudo`** — `sudo unpa -o` runs `tcpdump`/BPF capture (terminal prompts for your password as usual). Pass `--poll` (`sudo unpa -o --poll`) to stay on `psutil` socket polling without spawning `tcpdump`.
-- **Cross-user visibility** — Root polling lists sockets across all users with real process names (such as system daemons); any socket without a visible owning process is labeled `(other user)`.
-- **Why polling counts bump together** — `psutil` exposes interface-level counters rather than per-socket packet totals, so polling spreads interface packet deltas across active sockets using heuristic weights. Use `sudo` capture (without `--poll`) for real per-connection counts.
-- **eBPF on macOS** — eBPF is Linux-only. On macOS, BPF capture via `tcpdump` (the default `sudo` path) is the platform equivalent.
-- **DoH / encrypted DNS** — DNS-over-HTTPS cannot be decrypted from the wire, but `unpa` captures plaintext hostnames from TLS ClientHello packets (SNI extension) when running with `sudo` on macOS or Linux. This works for both TLS 1.2 and 1.3 connections and populates the DNS panel and `-r` IP-to-name resolution without requiring system DNS configuration changes. Press `r` in the live view to substitute captured names for remote IPs in connection rows. Known gaps: ECH hides the SNI, QUIC/HTTP3 (UDP 443) carries no readable SNI, and connections made by IP literal stay IP-only.
-
-## Install the Python edition from this checkout
+Start with the Python monitor. Polling uses `psutil` and needs no root privileges.
 
 ```sh
+git clone https://github.com/greenfan/unpa.git
+cd unpa
 python3 -m venv .venv
-source .venv/bin/activate
+. .venv/bin/activate
 python -m pip install '.[process]'
 unpa -o
 ```
 
-`-o` alone refreshes every second, excludes local-only traffic and groups by process without reverse lookups. Running with no arguments also enables LAN filtering and hostname resolution. Resolution can generate outbound requests. For a specific refresh interval, use `unpa -t 2 -g`. See `unpa --help` for all filters and defaults.
+`unpa -o` groups connections by process, skips localhost traffic and refreshes every second. Press **g** to inspect individual connections, **?** for help and **Q** to quit. Run `unpa` without flags to also filter LAN-to-LAN traffic and show known hostnames.
+
+## Choose a data source
+
+| Mode | Run from the checkout | What you get |
+| --- | --- | --- |
+| Polling | `unpa -o` | Open sockets and estimated packet counts per connection. |
+| Privileged polling | `sudo .venv/bin/unpa -o --poll` | Sockets across users, without packet capture. |
+| Packet capture | `sudo .venv/bin/unpa -o` | Observed packet counts and a DNS panel. Uses raw sockets on Linux and `tcpdump` on macOS. |
+| [Native eBPF](docs/EBPF.md) | `sudo build/unpa -a` after `make` on Linux | Interface and namespace totals, flow history and JSON output. No process or DNS data. |
+
+Polling distributes changes in interface counters across active sockets. Several rows can rise together even if only one connection is busy. Process names depend on what the OS exposes while a socket is open.
+
+Running the Python monitor as root enables hostname display and groups matching high-port sockets, even with `-o`. Use `-r` for known names or `-m` for grouping when running without root. Reverse lookups are off by default.
+
+Only monitor systems and traffic you’re authorized to observe. See `unpa --help` for filters and refresh settings.
 
 ## Keyboard guide · Python
 
 - **?** Show or dismiss help. **Q** Quit.
-- **q** Toggle reverse DNS lookups (`dig -x` / PTR; off by default unless `-q` is passed).
+- **q** Toggle reverse lookups. `-q` enables them at startup. Lookups can send requests to DNS and WHOIS servers.
 - **g** Switch between process groups and individual connections.
 - **x** Switch between a fitted dashboard and scrolling reports.
-- **–** (minus key) Expand or collapse the dashboard DNS list. `-d N` sets the compact row count; `-d 0` hides it.
-- **d** Open or close the dedicated DNS view. **r** Include or hide reverse names.
+
+During packet capture:
+
+- **-** Expand or collapse the dashboard DNS list. `-d N` sets the compact row count; `-d 0` hides it.
+- **d** Open or close the DNS view. **r** Show or hide reverse DNS entries.
 - **j / k** Select older / newer replies. Moving freezes the visible list, not collection.
 - **p** Hold or resume the DNS view. Returning to the dashboard also resumes it.
 
-### Reading DNS replies
+### Where names come from
 
-The dashboard puts DNS beside traffic on wide screens and underneath on smaller ones. The DNS view shows the selected name and additional answers below the list.
+The Python monitor checks `/etc/hosts` before using names learned from traffic. Capture reads DNS replies on UDP port 53. It records IPv4 answers, not IPv6 answers or DNS over TCP.
 
-`+2` means two more IPv4 answers were recorded. `—` means no IPv4 answer was recorded, **not** that the domain failed to resolve. This view covers the latest 20 recorded replies, before reverse-name filtering. It reads classic UDP DNS on port 53, not encrypted DNS, DNS over TCP, or IPv6 answer records. It isn't a complete DNS audit log.
+On macOS, capture also reads visible server names from TLS ClientHello messages on TCP port 443. These names can appear even when a browser uses DNS over HTTPS. They come from the TLS handshake, not a decrypted DNS reply. UNPA does not inspect QUIC handshakes or recover names hidden by Encrypted ClientHello.
+
+The DNS view keeps the latest 20 entries before filtering. `+2` means two more IPv4 answers were recorded. `—` means no IPv4 answer was recorded, not that the lookup failed.
 
 ## Development
 
